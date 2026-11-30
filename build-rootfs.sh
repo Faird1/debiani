@@ -102,9 +102,9 @@ chroot "$MOUNT_DIR" /bin/bash -c "
   apt-get update
   apt-get install -y --no-install-recommends \
     systemd systemd-sysv systemd-resolved dbus udev \
-    openssh-server sudo curl ca-certificates python3 e2fsprogs exfatprogs \
+    openssh-server sudo curl ca-certificates python3 e2fsprogs exfatprogs fdisk \
     wpasupplicant iw iproute2 iputils-ping \
-    zram-tools iptables \
+    iptables \
     podman crun uidmap fuse-overlayfs slirp4netns \
     cockpit cockpit-podman
 "
@@ -140,7 +140,8 @@ chroot "$MOUNT_DIR" /bin/bash -c "
   systemctl enable systemd-networkd
   systemctl enable systemd-resolved
   systemctl enable serial-getty@ttyGS0.service
-  systemctl enable zramswap
+  systemctl disable systemd-networkd-wait-online.service || true
+  systemctl mask systemd-networkd-wait-online.service
 
   # Запрет сна для сервера 24/7
   systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
@@ -156,7 +157,7 @@ cat << 'EOF' > "$MOUNT_DIR/etc/systemd/system.conf.d/99-watchdog.conf"
 RuntimeWatchdogSec=30s
 EOF
 
-# Авто-гашение подсветки экрана на старте
+# Авто-гашение подсветки экрана на старте (mtk leds требует 1 -> 0 для сброса состояния LK)
 cat << 'EOF' > "$MOUNT_DIR/etc/systemd/system/screen-blank.service"
 [Unit]
 Description=Turn off LCD backlight for headless server
@@ -164,7 +165,7 @@ After=local-fs.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'for f in /sys/class/leds/lcd-backlight/brightness /sys/class/backlight/*/brightness; do [ -w "$f" ] && echo 0 > "$f"; done; exit 0'
+ExecStart=/bin/sh -c 'for f in /sys/class/leds/lcd-backlight/brightness /sys/class/backlight/*/brightness; do if [ -w "$f" ]; then echo 1 > "$f" 2>/dev/null || true; sleep 0.2; echo 0 > "$f" 2>/dev/null || true; fi; done; [ -w /sys/class/graphics/fb0/blank ] && echo 4 > /sys/class/graphics/fb0/blank 2>/dev/null || true; exit 0'
 
 [Install]
 WantedBy=multi-user.target
@@ -173,7 +174,28 @@ mkdir -p "$MOUNT_DIR/etc/systemd/system/multi-user.target.wants"
 ln -sf /etc/systemd/system/screen-blank.service \
   "$MOUNT_DIR/etc/systemd/system/multi-user.target.wants/screen-blank.service"
 
-# Контроль зарядки: отключаем на >= 60%, включаем на <= 50%
+# Настройка zram (2 ГБ на zstd напрямую через zramctl, т.к. CONFIG_ZRAM=y вшит в ядро без modprobe)
+cat << 'EOF' > "$MOUNT_DIR/etc/systemd/system/zram-setup.service"
+[Unit]
+Description=Configure ZRAM swap (2G zstd)
+DefaultDependencies=no
+After=local-fs.target
+Before=swap.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'zramctl /dev/zram0 --algorithm zstd --size 2G && mkswap /dev/zram0 && swapon -p 100 /dev/zram0'
+ExecStop=/bin/sh -c 'swapoff /dev/zram0 || true; zramctl --reset /dev/zram0 || true'
+
+[Install]
+WantedBy=swap.target
+EOF
+mkdir -p "$MOUNT_DIR/etc/systemd/system/swap.target.wants"
+ln -sf /etc/systemd/system/zram-setup.service \
+  "$MOUNT_DIR/etc/systemd/system/swap.target.wants/zram-setup.service"
+
+# Контроль зарядки: отключаем на >= 60%, включаем на <= 50% (через mtk_battery_cmd/current_cmd)
 mkdir -p "$MOUNT_DIR/usr/local/sbin"
 cat << 'EOF' > "$MOUNT_DIR/usr/local/sbin/charge-limit.sh"
 #!/bin/sh
@@ -184,12 +206,16 @@ CAP_FILE="/sys/class/power_supply/battery/capacity"
 CAP=$(cat "$CAP_FILE")
 
 set_charging() {
-  VAL="$1"
-  if [ -w /proc/mtk_battery_cmd/en_power_path ]; then
-    echo "$VAL" > /proc/mtk_battery_cmd/en_power_path 2>/dev/null || true
+  ENABLE="$1"
+  if [ -w /proc/mtk_battery_cmd/current_cmd ]; then
+    if [ "$ENABLE" -eq 0 ]; then
+      echo "0 1" > /proc/mtk_battery_cmd/current_cmd 2>/dev/null || true
+    else
+      echo "0 0" > /proc/mtk_battery_cmd/current_cmd 2>/dev/null || true
+    fi
   fi
   if [ -w /sys/class/power_supply/battery/charging_enabled ]; then
-    echo "$VAL" > /sys/class/power_supply/battery/charging_enabled 2>/dev/null || true
+    echo "$ENABLE" > /sys/class/power_supply/battery/charging_enabled 2>/dev/null || true
   fi
 }
 
