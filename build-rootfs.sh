@@ -95,8 +95,6 @@ chmod +x "$MOUNT_DIR/usr/sbin/policy-rc.d"
 mkdir -p "$MOUNT_DIR/usr/share/keyrings" "$MOUNT_DIR/etc/apt/sources.list.d"
 curl -fsSL https://pkgs.tailscale.com/stable/debian/bookworm.noarmor.gpg \
   -o "$MOUNT_DIR/usr/share/keyrings/tailscale-archive-keyring.gpg"
-curl -fsSL https://pkgs.tailscale.com/stable/debian/bookworm.tailscale-keyring.list \
-  -o "$MOUNT_DIR/etc/apt/sources.list.d/tailscale.list"
 
 chroot "$MOUNT_DIR" /bin/bash -c "
   set -e
@@ -108,7 +106,19 @@ chroot "$MOUNT_DIR" /bin/bash -c "
     wpasupplicant iw iproute2 iputils-ping \
     zram-tools iptables \
     podman crun uidmap fuse-overlayfs slirp4netns \
-    cockpit cockpit-podman tailscale
+    cockpit cockpit-podman
+"
+
+# Восстанавливаем resolv.conf после установки systemd-resolved и ставим tailscale
+cp -L /etc/resolv.conf "$MOUNT_DIR/etc/resolv.conf"
+curl -fsSL https://pkgs.tailscale.com/stable/debian/bookworm.tailscale-keyring.list \
+  -o "$MOUNT_DIR/etc/apt/sources.list.d/tailscale.list"
+
+chroot "$MOUNT_DIR" /bin/bash -c "
+  set -e
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update
+  apt-get install -y --no-install-recommends tailscale
 
   apt-get clean
   rm -rf /var/lib/apt/lists/* /var/cache/apt/* \
