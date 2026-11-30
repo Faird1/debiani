@@ -29,6 +29,7 @@ jobs:
             qemu-user-static \
             binfmt-support \
             e2fsprogs \
+            android-sdk-libsparse-utils \
             python3 \
             curl \
             tar \
@@ -70,11 +71,15 @@ jobs:
             --dtb kernel_dl/mt6765.dtb \
             --output boot.img
 
-      - name: Build Debian Bookworm ARM64 rootfs image
+      - name: Build Debian Bookworm ARM64 rootfs image (Android sparse)
         run: |
           chmod +x build-rootfs.sh install.sh
-          sudo IMG_SIZE_MB=2560 ./build-rootfs.sh
+          sudo IMG_SIZE_MB=3072 ./build-rootfs.sh
           sudo chown "$(id -u):$(id -g)" debian-blossom.img
+          img2simg debian-blossom.img debian-blossom.sparse.img
+          mv debian-blossom.sparse.img debian-blossom.img
+          file debian-blossom.img
+          ls -lh debian-blossom.img
 
       - name: Package release archive
         run: |

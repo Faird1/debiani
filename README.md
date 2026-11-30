@@ -10,11 +10,12 @@
 ---
 
 ## Что внутри образа
-* **Минимальный Debian Bookworm `arm64`** (`minbase`, без `doc`/`man`/лишних локалей)
-* **Сеть:** лёгкий `systemd-networkd` + `wpa_supplicant` + скрипт `wifi-connect` (без тяжёлого NetworkManager)
+* **Минимальный Debian Bookworm `arm64`** (`minbase`, без `doc`/`man` и всех локалей кроме `en` и `ru`), `debian-blossom.img` в формате **Android sparse** для быстрой прошивки
+* **Сеть:** лёгкий `systemd-networkd` + `wpa_supplicant` + скрипт `wifi-connect`
 * **Память и ресурс eMMC:** `zram` (`zstd`, 50% от ОЗУ), тюнинг `sysctl` под 4 ГБ RAM, логи `journald` и `/var/log` в `tmpfs` (RAM), корень с `noatime,commit=60`
-* **microSD:** авто-монтирование `/dev/mmcblk1p1` в `/mnt/sdcard` (`nofail`) + скрипт `sdcard-setup` (форматирует SD в `ext4` и переносит `/var/lib/containers` на microSD)
-* **Сервисы:** `ssh`, `tailscaled`, `podman` (`crun`, `uidmap`, `fuse-overlayfs`, `slirp4netns`)
+* **24/7 сервер:** запрет сна (`sleep`/`suspend` замаскированы), аппаратный Watchdog (30 сек), авто-гашение экрана, лимит зарядки **50–60%** (`charge-limit.timer`), авто-старт от розетки
+* **microSD:** авто-монтирование `/dev/mmcblk1p1` в `/mnt/sdcard` (`nofail`, с поддержкой `exfatprogs`) + скрипт `sdcard-setup` (форматирует SD в `ext4` и переносит `/var/lib/containers` на microSD)
+* **Сервисы:** `ssh`, `tailscaled`, `podman` (`crun`, `uidmap`, `fuse-overlayfs`, `slirp4netns`, `iptables`), `cockpit` + `cockpit-podman` (веб-панель на порту `9090`)
 
 ---
 

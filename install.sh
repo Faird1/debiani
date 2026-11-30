@@ -129,6 +129,9 @@ if [[ $DO_CDMS -eq 1 ]]; then
     fastboot oem cdms
 fi
 
+# Отключаем off-mode-charge (если поддерживается LK), чтобы телефон сам стартовал от розетки
+fastboot oem off-mode-charge 0 2>/dev/null || true
+
 echo
 echo -e "${GREEN}>> Done! Rebooting into Debian...${NC}"
 fastboot reboot

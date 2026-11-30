@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # Сборка облегчённого образа Debian Bookworm (arm64) для Redmi 9C NFC (xiaomi-blossom)
-# Предустановлено: SSH, Tailscale, Podman (rootful + rootless), zram (zstd), systemd-networkd + wpa_supplicant
+# Включено: SSH, Tailscale, Podman (rootful + rootless), Cockpit + cockpit-podman, zram, exfatprogs,
+#           лимит зарядки 50-60%, запрет сна + watchdog, гашение экрана, логи в RAM, авто-SD.
 
 if [[ $EUID -ne 0 ]]; then
   echo "Ошибка: запусти скрипт через sudo (нужно для debootstrap и mount)."
@@ -13,7 +14,7 @@ ARCH="arm64"
 SUITE="bookworm"
 MIRROR="http://deb.debian.org/debian"
 IMG_NAME="debian-blossom.img"
-IMG_SIZE_MB="${IMG_SIZE_MB:-2560}"
+IMG_SIZE_MB="${IMG_SIZE_MB:-3072}"
 MOUNT_DIR="/mnt/debian-blossom"
 HOSTNAME="redmi9c-debian"
 ROOT_PASS="debian"
@@ -50,13 +51,13 @@ cp /usr/bin/qemu-aarch64-static "$MOUNT_DIR/usr/bin/"
 echo "[3/7] Завершаю второй этап debootstrap..."
 chroot "$MOUNT_DIR" /debootstrap/debootstrap --second-stage
 
-echo "[4/7] Настраиваю лёгкий образ и устанавливаю SSH, Tailscale, Podman..."
+echo "[4/7] Настраиваю систему и устанавливаю пакеты..."
 mount --bind /dev "$MOUNT_DIR/dev"
 mount --bind /dev/pts "$MOUNT_DIR/dev/pts"
 mount -t proc /proc "$MOUNT_DIR/proc"
 mount -t sysfs /sys "$MOUNT_DIR/sys"
 
-# Исключаем man/doc/локали для минимального веса образа
+# Исключаем doc/man/info и все локали кроме en и ru
 mkdir -p "$MOUNT_DIR/etc/dpkg/dpkg.cfg.d"
 cat << 'EOF' > "$MOUNT_DIR/etc/dpkg/dpkg.cfg.d/01_nodoc"
 path-exclude=/usr/share/doc/*
@@ -64,6 +65,7 @@ path-exclude=/usr/share/man/*
 path-exclude=/usr/share/info/*
 path-exclude=/usr/share/locale/*
 path-include=/usr/share/locale/en*
+path-include=/usr/share/locale/ru*
 EOF
 
 cat << EOF > "$MOUNT_DIR/etc/apt/sources.list"
@@ -79,10 +81,10 @@ cat << EOF > "$MOUNT_DIR/etc/hosts"
 EOF
 
 cat << 'EOF' > "$MOUNT_DIR/etc/fstab"
-/dev/mmcblk0p41  /            ext4   defaults,noatime,commit=60               0  1
+/dev/mmcblk0p41  /            ext4   defaults,noatime,commit=60                          0  1
 /dev/mmcblk1p1   /mnt/sdcard  auto   defaults,nofail,noatime,x-systemd.device-timeout=5  0  2
-tmpfs            /tmp         tmpfs  nodev,nosuid,size=512M                   0  0
-tmpfs            /var/log     tmpfs  nodev,nosuid,mode=0755,size=128M         0  0
+tmpfs            /tmp         tmpfs  nodev,nosuid,size=512M                              0  0
+tmpfs            /var/log     tmpfs  nodev,nosuid,mode=0755,size=128M                    0  0
 EOF
 mkdir -p "$MOUNT_DIR/mnt/sdcard"
 
@@ -96,10 +98,11 @@ chroot "$MOUNT_DIR" /bin/bash -c "
   apt-get update
   apt-get install -y --no-install-recommends \
     systemd systemd-sysv systemd-resolved dbus udev \
-    openssh-server sudo curl ca-certificates python3 e2fsprogs \
+    openssh-server sudo curl ca-certificates python3 e2fsprogs exfatprogs \
     wpasupplicant iw iproute2 iputils-ping \
     zram-tools iptables \
-    podman crun uidmap fuse-overlayfs slirp4netns
+    podman crun uidmap fuse-overlayfs slirp4netns \
+    cockpit cockpit-podman
 
   mkdir -p /usr/share/keyrings
   curl -fsSL https://pkgs.tailscale.com/stable/debian/bookworm.noarmor.gpg \
@@ -112,20 +115,106 @@ chroot "$MOUNT_DIR" /bin/bash -c "
   apt-get clean
   rm -rf /var/lib/apt/lists/* /var/cache/apt/* \
          /usr/share/doc/* /usr/share/man/* /usr/share/info/*
+  find /usr/share/locale -mindepth 1 -maxdepth 1 ! -name 'en*' ! -name 'ru*' -exec rm -rf {} + 2>/dev/null || true
 
   echo 'root:${ROOT_PASS}' | chpasswd
   sed -i 's/^#*PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
 
+  # Разрешаем вход root в Cockpit (порт 9090)
+  if [ -f /etc/cockpit/disallowed-users ]; then
+    sed -i '/^root$/d' /etc/cockpit/disallowed-users
+  fi
+
   systemctl enable ssh
   systemctl enable tailscaled
+  systemctl enable cockpit.socket
   systemctl enable systemd-networkd
   systemctl enable systemd-resolved
   systemctl enable serial-getty@ttyGS0.service
   systemctl enable zramswap
+
+  # Запрет сна для сервера 24/7
+  systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
 "
 
 rm -f "$MOUNT_DIR/usr/sbin/policy-rc.d"
 ln -sf /run/systemd/resolve/stub-resolv.conf "$MOUNT_DIR/etc/resolv.conf"
+
+# Аппаратный Watchdog MediaTek (30 сек)
+mkdir -p "$MOUNT_DIR/etc/systemd/system.conf.d"
+cat << 'EOF' > "$MOUNT_DIR/etc/systemd/system.conf.d/99-watchdog.conf"
+[Manager]
+RuntimeWatchdogSec=30s
+EOF
+
+# Авто-гашение подсветки экрана на старте
+cat << 'EOF' > "$MOUNT_DIR/etc/systemd/system/screen-blank.service"
+[Unit]
+Description=Turn off LCD backlight for headless server
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'for f in /sys/class/leds/lcd-backlight/brightness /sys/class/backlight/*/brightness; do [ -w "$f" ] && echo 0 > "$f"; done; exit 0'
+
+[Install]
+WantedBy=multi-user.target
+EOF
+mkdir -p "$MOUNT_DIR/etc/systemd/system/multi-user.target.wants"
+ln -sf /etc/systemd/system/screen-blank.service \
+  "$MOUNT_DIR/etc/systemd/system/multi-user.target.wants/screen-blank.service"
+
+# Контроль зарядки: отключаем на >= 60%, включаем на <= 50%
+mkdir -p "$MOUNT_DIR/usr/local/sbin"
+cat << 'EOF' > "$MOUNT_DIR/usr/local/sbin/charge-limit.sh"
+#!/bin/sh
+set -eu
+
+CAP_FILE="/sys/class/power_supply/battery/capacity"
+[ -r "$CAP_FILE" ] || exit 0
+CAP=$(cat "$CAP_FILE")
+
+set_charging() {
+  VAL="$1"
+  if [ -w /proc/mtk_battery_cmd/en_power_path ]; then
+    echo "$VAL" > /proc/mtk_battery_cmd/en_power_path 2>/dev/null || true
+  fi
+  if [ -w /sys/class/power_supply/battery/charging_enabled ]; then
+    echo "$VAL" > /sys/class/power_supply/battery/charging_enabled 2>/dev/null || true
+  fi
+}
+
+if [ "$CAP" -ge 60 ]; then
+  set_charging 0
+elif [ "$CAP" -le 50 ]; then
+  set_charging 1
+fi
+EOF
+chmod +x "$MOUNT_DIR/usr/local/sbin/charge-limit.sh"
+
+cat << 'EOF' > "$MOUNT_DIR/etc/systemd/system/charge-limit.service"
+[Unit]
+Description=Maintain battery charge between 50% and 60%
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/charge-limit.sh
+EOF
+
+cat << 'EOF' > "$MOUNT_DIR/etc/systemd/system/charge-limit.timer"
+[Unit]
+Description=Check battery charge every 60 seconds
+
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=60s
+
+[Install]
+WantedBy=timers.target
+EOF
+mkdir -p "$MOUNT_DIR/etc/systemd/system/timers.target.wants"
+ln -sf /etc/systemd/system/charge-limit.timer \
+  "$MOUNT_DIR/etc/systemd/system/timers.target.wants/charge-limit.timer"
 
 # Настройка DHCP для wlan0 через systemd-networkd
 mkdir -p "$MOUNT_DIR/etc/systemd/network"
@@ -137,8 +226,7 @@ Name=wlan0
 DHCP=yes
 EOF
 
-# Удобный скрипт подключения к Wi-Fi: wifi-connect "SSID" "PASSWORD"
-mkdir -p "$MOUNT_DIR/usr/local/sbin"
+# Скрипт подключения к Wi-Fi: wifi-connect "SSID" "PASSWORD"
 cat << 'EOF' > "$MOUNT_DIR/usr/local/sbin/wifi-connect"
 #!/bin/sh
 set -eu
@@ -163,7 +251,7 @@ PERCENT=50
 PRIORITY=100
 EOF
 
-# IP forwarding для проброса портов контейнеров и Tailscale exit-node/subnet router
+# IP forwarding для проброса портов контейнеров и Tailscale
 cat << 'EOF' > "$MOUNT_DIR/etc/sysctl.d/99-containers.conf"
 net.ipv4.ip_forward=1
 net.ipv6.conf.all.forwarding=1
@@ -177,7 +265,7 @@ vm.dirty_background_ratio=5
 vm.dirty_ratio=15
 EOF
 
-# Логи journald в RAM (не изнашивают eMMC)
+# Логи journald в RAM
 mkdir -p "$MOUNT_DIR/etc/systemd/journald.conf.d"
 cat << 'EOF' > "$MOUNT_DIR/etc/systemd/journald.conf.d/99-volatile.conf"
 [Journal]
