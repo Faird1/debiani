@@ -79,8 +79,12 @@ cat << EOF > "$MOUNT_DIR/etc/hosts"
 EOF
 
 cat << 'EOF' > "$MOUNT_DIR/etc/fstab"
-tmpfs   /tmp    tmpfs   nodev,nosuid,size=256M  0   0
+/dev/mmcblk0p41  /            ext4   defaults,noatime,commit=60               0  1
+/dev/mmcblk1p1   /mnt/sdcard  auto   defaults,nofail,noatime,x-systemd.device-timeout=5  0  2
+tmpfs            /tmp         tmpfs  nodev,nosuid,size=512M                   0  0
+tmpfs            /var/log     tmpfs  nodev,nosuid,mode=0755,size=128M         0  0
 EOF
+mkdir -p "$MOUNT_DIR/mnt/sdcard"
 
 cp -L /etc/resolv.conf "$MOUNT_DIR/etc/resolv.conf"
 printf '#!/bin/sh\nexit 101\n' > "$MOUNT_DIR/usr/sbin/policy-rc.d"
@@ -164,6 +168,58 @@ cat << 'EOF' > "$MOUNT_DIR/etc/sysctl.d/99-containers.conf"
 net.ipv4.ip_forward=1
 net.ipv6.conf.all.forwarding=1
 EOF
+
+# Оптимизация памяти и I/O для 4 ГБ ОЗУ + zram + eMMC
+cat << 'EOF' > "$MOUNT_DIR/etc/sysctl.d/99-performance.conf"
+vm.swappiness=100
+vm.vfs_cache_pressure=50
+vm.dirty_background_ratio=5
+vm.dirty_ratio=15
+EOF
+
+# Логи journald в RAM (не изнашивают eMMC)
+mkdir -p "$MOUNT_DIR/etc/systemd/journald.conf.d"
+cat << 'EOF' > "$MOUNT_DIR/etc/systemd/journald.conf.d/99-volatile.conf"
+[Journal]
+Storage=volatile
+RuntimeMaxUse=64M
+EOF
+
+# Скрипт подготовки microSD под ext4 и переноса хранилища Podman на microSD
+cat << 'EOF' > "$MOUNT_DIR/usr/local/sbin/sdcard-setup"
+#!/bin/sh
+set -eu
+DEV="/dev/mmcblk1p1"
+MNT="/mnt/sdcard"
+
+if [ ! -b "$DEV" ]; then
+  echo "Error: $DEV not found. Insert microSD card and check lsblk."
+  exit 1
+fi
+
+echo "WARNING: This will format $DEV as ext4 and move /var/lib/containers to $MNT/containers."
+printf "Continue? [y/N]: "
+read -r ans
+case "$ans" in
+  y|Y) ;;
+  *) echo "Aborted."; exit 0 ;;
+esac
+
+umount "$MNT" 2>/dev/null || true
+mkfs.ext4 -F -L sdcard "$DEV"
+mkdir -p "$MNT"
+mount "$MNT"
+
+mkdir -p "$MNT/containers" "$MNT/data"
+if [ -d /var/lib/containers ] && [ ! -L /var/lib/containers ]; then
+  cp -a /var/lib/containers/. "$MNT/containers/" 2>/dev/null || true
+  rm -rf /var/lib/containers
+fi
+ln -sT "$MNT/containers" /var/lib/containers
+
+echo "Done! $DEV mounted at $MNT and /var/lib/containers -> $MNT/containers"
+EOF
+chmod +x "$MOUNT_DIR/usr/local/sbin/sdcard-setup"
 
 # Страховочный симлинк на случай запуска с непатченным initramfs от alpican
 ln -sf /sbin/init "$MOUNT_DIR/sbin/openrc-init"

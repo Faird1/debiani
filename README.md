@@ -12,7 +12,8 @@
 ## Что внутри образа
 * **Минимальный Debian Bookworm `arm64`** (`minbase`, без `doc`/`man`/лишних локалей)
 * **Сеть:** лёгкий `systemd-networkd` + `wpa_supplicant` + скрипт `wifi-connect` (без тяжёлого NetworkManager)
-* **Память:** `zram` (`zstd`, 50% от ОЗУ)
+* **Память и ресурс eMMC:** `zram` (`zstd`, 50% от ОЗУ), тюнинг `sysctl` под 4 ГБ RAM, логи `journald` и `/var/log` в `tmpfs` (RAM), корень с `noatime,commit=60`
+* **microSD:** авто-монтирование `/dev/mmcblk1p1` в `/mnt/sdcard` (`nofail`) + скрипт `sdcard-setup` (форматирует SD в `ext4` и переносит `/var/lib/containers` на microSD)
 * **Сервисы:** `ssh`, `tailscaled`, `podman` (`crun`, `uidmap`, `fuse-overlayfs`, `slirp4netns`)
 
 ---
