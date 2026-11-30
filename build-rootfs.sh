@@ -129,6 +129,10 @@ chroot "$MOUNT_DIR" /bin/bash -c "
   echo 'root:${ROOT_PASS}' | chpasswd
   sed -i 's/^#*PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
 
+  # Ядро 4.19 стабильно работает с iptables-legacy (iptables-nft ломает CNI/Podman)
+  update-alternatives --set iptables /usr/sbin/iptables-legacy
+  update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy
+
   # Разрешаем вход root в Cockpit (порт 9090)
   if [ -f /etc/cockpit/disallowed-users ]; then
     sed -i '/^root$/d' /etc/cockpit/disallowed-users
