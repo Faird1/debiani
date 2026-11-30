@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Скрипт сборки образа Debian Bookworm (arm64) для Redmi 9C NFC (xiaomi-blossom)
+# Сборка облегчённого образа Debian Bookworm (arm64) для Redmi 9C NFC (xiaomi-blossom)
+# Предустановлено: SSH, Tailscale, Podman (rootful + rootless), zram (zstd), systemd-networkd + wpa_supplicant
 
 if [[ $EUID -ne 0 ]]; then
   echo "Ошибка: запусти скрипт через sudo (нужно для debootstrap и mount)."
@@ -41,19 +42,29 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "[2/7] Запускаю debootstrap (${SUITE} / ${ARCH})..."
-debootstrap --arch="$ARCH" --foreign "$SUITE" "$MOUNT_DIR" "$MIRROR"
+echo "[2/7] Запускаю debootstrap --variant=minbase (${SUITE} / ${ARCH})..."
+debootstrap --arch="$ARCH" --variant=minbase --foreign "$SUITE" "$MOUNT_DIR" "$MIRROR"
 
 cp /usr/bin/qemu-aarch64-static "$MOUNT_DIR/usr/bin/"
 
 echo "[3/7] Завершаю второй этап debootstrap..."
 chroot "$MOUNT_DIR" /debootstrap/debootstrap --second-stage
 
-echo "[4/7] Настраиваю систему и устанавливаю пакеты..."
+echo "[4/7] Настраиваю лёгкий образ и устанавливаю SSH, Tailscale, Podman..."
 mount --bind /dev "$MOUNT_DIR/dev"
 mount --bind /dev/pts "$MOUNT_DIR/dev/pts"
 mount -t proc /proc "$MOUNT_DIR/proc"
 mount -t sysfs /sys "$MOUNT_DIR/sys"
+
+# Исключаем man/doc/локали для минимального веса образа
+mkdir -p "$MOUNT_DIR/etc/dpkg/dpkg.cfg.d"
+cat << 'EOF' > "$MOUNT_DIR/etc/dpkg/dpkg.cfg.d/01_nodoc"
+path-exclude=/usr/share/doc/*
+path-exclude=/usr/share/man/*
+path-exclude=/usr/share/info/*
+path-exclude=/usr/share/locale/*
+path-include=/usr/share/locale/en*
+EOF
 
 cat << EOF > "$MOUNT_DIR/etc/apt/sources.list"
 deb ${MIRROR} ${SUITE} main contrib non-free non-free-firmware
@@ -76,23 +87,71 @@ printf '#!/bin/sh\nexit 101\n' > "$MOUNT_DIR/usr/sbin/policy-rc.d"
 chmod +x "$MOUNT_DIR/usr/sbin/policy-rc.d"
 
 chroot "$MOUNT_DIR" /bin/bash -c "
+  set -e
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
   apt-get install -y --no-install-recommends \
-    systemd systemd-sysv dbus udev \
-    openssh-server sudo curl ca-certificates python3 \
-    network-manager wpasupplicant iw iproute2 iputils-ping net-tools e2fsprogs \
-    zram-tools iptables uidmap fuse-overlayfs slirp4netns
+    systemd systemd-sysv systemd-resolved dbus udev \
+    openssh-server sudo curl ca-certificates python3 e2fsprogs \
+    wpasupplicant iw iproute2 iputils-ping \
+    zram-tools iptables \
+    podman crun uidmap fuse-overlayfs slirp4netns
+
+  mkdir -p /usr/share/keyrings
+  curl -fsSL https://pkgs.tailscale.com/stable/debian/bookworm.noarmor.gpg \
+    -o /usr/share/keyrings/tailscale-archive-keyring.gpg
+  curl -fsSL https://pkgs.tailscale.com/stable/debian/bookworm.tailscale-keyring.list \
+    -o /etc/apt/sources.list.d/tailscale.list
+  apt-get update
+  apt-get install -y --no-install-recommends tailscale
+
   apt-get clean
-  rm -rf /var/lib/apt/lists/*
+  rm -rf /var/lib/apt/lists/* /var/cache/apt/* \
+         /usr/share/doc/* /usr/share/man/* /usr/share/info/*
+
   echo 'root:${ROOT_PASS}' | chpasswd
   sed -i 's/^#*PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
+
   systemctl enable ssh
-  systemctl enable NetworkManager
+  systemctl enable tailscaled
+  systemctl enable systemd-networkd
+  systemctl enable systemd-resolved
   systemctl enable serial-getty@ttyGS0.service
   systemctl enable zramswap
 "
 
+rm -f "$MOUNT_DIR/usr/sbin/policy-rc.d"
+ln -sf /run/systemd/resolve/stub-resolv.conf "$MOUNT_DIR/etc/resolv.conf"
+
+# Настройка DHCP для wlan0 через systemd-networkd
+mkdir -p "$MOUNT_DIR/etc/systemd/network"
+cat << 'EOF' > "$MOUNT_DIR/etc/systemd/network/20-wlan.network"
+[Match]
+Name=wlan0
+
+[Network]
+DHCP=yes
+EOF
+
+# Удобный скрипт подключения к Wi-Fi: wifi-connect "SSID" "PASSWORD"
+mkdir -p "$MOUNT_DIR/usr/local/sbin"
+cat << 'EOF' > "$MOUNT_DIR/usr/local/sbin/wifi-connect"
+#!/bin/sh
+set -eu
+if [ "$#" -lt 2 ]; then
+  echo "Usage: wifi-connect <SSID> <PASSWORD>"
+  exit 1
+fi
+mkdir -p /etc/wpa_supplicant
+wpa_passphrase "$1" "$2" > /etc/wpa_supplicant/wpa_supplicant-wlan0.conf
+chmod 600 /etc/wpa_supplicant/wpa_supplicant-wlan0.conf
+systemctl enable --now wpa_supplicant@wlan0.service
+systemctl restart systemd-networkd
+echo "Wi-Fi configured for '$1'. Check IP with: ip -4 addr show wlan0"
+EOF
+chmod +x "$MOUNT_DIR/usr/local/sbin/wifi-connect"
+
+# Настройка zram (50% RAM на zstd)
 mkdir -p "$MOUNT_DIR/etc/default" "$MOUNT_DIR/etc/sysctl.d"
 cat << 'EOF' > "$MOUNT_DIR/etc/default/zramswap"
 ALGO=zstd
@@ -100,13 +159,11 @@ PERCENT=50
 PRIORITY=100
 EOF
 
+# IP forwarding для проброса портов контейнеров и Tailscale exit-node/subnet router
 cat << 'EOF' > "$MOUNT_DIR/etc/sysctl.d/99-containers.conf"
 net.ipv4.ip_forward=1
 net.ipv6.conf.all.forwarding=1
 EOF
-
-rm -f "$MOUNT_DIR/usr/sbin/policy-rc.d"
-printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "$MOUNT_DIR/etc/resolv.conf"
 
 # Страховочный симлинк на случай запуска с непатченным initramfs от alpican
 ln -sf /sbin/init "$MOUNT_DIR/sbin/openrc-init"
@@ -155,7 +212,7 @@ EOF
 Description=MediaTek WMT Pyloader (WiFi firmware loader)
 DefaultDependencies=no
 After=local-fs.target systemd-udevd.service
-Before=network-pre.target NetworkManager.service
+Before=network-pre.target wpa_supplicant@wlan0.service systemd-networkd.service
 Wants=network-pre.target
 
 [Service]
