@@ -90,15 +90,15 @@ case $lk_choice in
 esac
 
 echo
-echo -e "${WHITE}>> Flash Alpican boot logo?${NC}"
-echo -e "${WHITE}>> 1) logo_redmi_alpine.bin${NC}"
+echo -e "${WHITE}>> Flash Debian boot logo?${NC}"
+echo -e "${WHITE}>> 1) logo_debian.bin${NC}"
 echo -e "${WHITE}>> 2) Skip logo partition${NC}"
 echo -ne "${WHITE}>> Choice [1-2]: ${NC}"
 read -r logo_choice
 
 DO_LOGO=0
 case $logo_choice in
-    1) LOGO_FILE="logo_redmi_alpine.bin"; DO_LOGO=1 ;;
+    1) LOGO_FILE="logo_debian.bin"; DO_LOGO=1 ;;
     2) DO_LOGO=0 ;;
     *) echo -e "${RED}>> Aborted.${NC}"; exit 1 ;;
 esac
