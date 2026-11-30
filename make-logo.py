@@ -84,7 +84,7 @@ def main() -> int:
     splash_bgra = render_debian_splash(args.png)
     splash_z = zlib.compress(splash_bgra, level=9)
 
-    for idx in (0, 38):
+    for idx in (0, 38, 61, 62):
         if idx < count:
             chunks[idx] = splash_z
 
