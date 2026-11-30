@@ -110,6 +110,7 @@ chroot "$MOUNT_DIR" /bin/bash -c "
 "
 
 # Восстанавливаем resolv.conf после установки systemd-resolved и ставим tailscale
+rm -f "$MOUNT_DIR/etc/resolv.conf"
 cp -L /etc/resolv.conf "$MOUNT_DIR/etc/resolv.conf"
 curl -fsSL https://pkgs.tailscale.com/stable/debian/bookworm.tailscale-keyring.list \
   -o "$MOUNT_DIR/etc/apt/sources.list.d/tailscale.list"
