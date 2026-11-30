@@ -318,8 +318,9 @@ echo "Done! $DEV mounted at $MNT and /var/lib/containers -> $MNT/containers"
 EOF
 chmod +x "$MOUNT_DIR/usr/local/sbin/sdcard-setup"
 
-# Страховочный симлинк на случай запуска с непатченным initramfs от alpican
-ln -sf /sbin/init "$MOUNT_DIR/sbin/openrc-init"
+# Относительный симлинк для init, чтобы проверка [ -x "$newroot/sbin/init" ] в initramfs проходила до switch_root
+ln -sf ../lib/systemd/systemd "$MOUNT_DIR/usr/sbin/init"
+ln -sf init "$MOUNT_DIR/usr/sbin/openrc-init"
 
 echo "[5/7] Копирую firmware, wmt-pyloader и модули ядра (если есть)..."
 if [[ -d "./firmware" ]]; then
