@@ -1,0 +1,104 @@
+name: Build Debian Image for Redmi 9C NFC
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "GitHub repository with kernel releases (Image.gz-dtb, mt6765.dtb)"
+        required: false
+        default: "Faird1/kernel_xiaomi_blossom_linux"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout debiani
+        uses: actions/checkout@v4
+
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            debootstrap \
+            qemu-user-static \
+            binfmt-support \
+            e2fsprogs \
+            python3 \
+            curl \
+            tar \
+            gzip
+
+      - name: Download Alpican 4.1 release (base boot.img, vbmeta, lk, firmware, wmt-pyloader)
+        run: |
+          mkdir -p alpican_dl alpican_rootfs
+          curl -sL -o alpican_dl/alpican.tar.gz \
+            "https://github.com/99-blossom/alpican/releases/download/4.1/alpican-4.1-20260804-1934-from-linux.tar.gz"
+          tar -xzf alpican_dl/alpican.tar.gz -C alpican_dl
+
+          sudo mount -o loop,ro alpican_dl/alpican/rootfs.img alpican_rootfs
+          mkdir -p firmware wmt-pyloader
+          sudo cp -a alpican_rootfs/lib/firmware/. firmware/
+          sudo cp -a alpican_rootfs/opt/wmt-pyloader/. wmt-pyloader/
+          sudo umount alpican_rootfs
+          sudo chown -R "$(id -u):$(id -g)" firmware wmt-pyloader
+
+      - name: Download custom kernel from kernel_xiaomi_blossom_linux latest release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KERNEL_REPO: ${{ github.event.inputs.kernel_repo || 'Faird1/kernel_xiaomi_blossom_linux' }}
+        run: |
+          mkdir -p kernel_dl
+          if ! gh release download -R "$KERNEL_REPO" -D kernel_dl -p "Image.gz" -p "mt6765.dtb"; then
+            echo "ERROR: No release with Image.gz and mt6765.dtb found in $KERNEL_REPO."
+            echo "Enable and run the 'Build kernel' workflow in $KERNEL_REPO first!"
+            exit 1
+          fi
+          cat kernel_dl/Image.gz kernel_dl/mt6765.dtb > kernel_dl/Image.gz-dtb
+          ls -lh kernel_dl
+
+      - name: Repack boot.img with custom kernel and systemd init patch
+        run: |
+          python3 repack-boot.py \
+            --base-boot alpican_dl/alpican/boot.img \
+            --kernel kernel_dl/Image.gz-dtb \
+            --dtb kernel_dl/mt6765.dtb \
+            --output boot.img
+
+      - name: Build Debian Bookworm ARM64 rootfs image
+        run: |
+          chmod +x build-rootfs.sh install.sh
+          sudo IMG_SIZE_MB=2560 ./build-rootfs.sh
+          sudo chown "$(id -u):$(id -g)" debian-blossom.img
+
+      - name: Package release archive
+        run: |
+          mkdir -p out_pkg/debiani
+          cp boot.img debian-blossom.img install.sh README.md out_pkg/debiani/
+          cp alpican_dl/alpican/vbmeta.img \
+             alpican_dl/alpican/lk_blossom_R.img \
+             alpican_dl/alpican/oem-cdms-logo-lk.img \
+             alpican_dl/alpican/logo_redmi_alpine.bin \
+             out_pkg/debiani/
+          chmod +x out_pkg/debiani/install.sh
+
+          ARCHIVE="debiani-bookworm-arm64-${GITHUB_SHA::7}.tar.gz"
+          tar -czf "$ARCHIVE" -C out_pkg debiani
+          sha256sum "$ARCHIVE" > SHA256SUMS.txt
+          echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
+          echo "TAG=debian-$(date +'%Y%m%d-%H%M%S')-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+          ls -lh "$ARCHIVE"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: "Debian Bookworm ARM64 (${{ env.TAG }})"
+          files: |
+            ${{ env.ARCHIVE }}
+            SHA256SUMS.txt

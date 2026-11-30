@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Скрипт сборки образа Debian Bookworm (arm64) для Redmi 9C NFC (xiaomi-blossom)
+
+if [[ $EUID -ne 0 ]]; then
+  echo "Ошибка: запусти скрипт через sudo (нужно для debootstrap и mount)."
+  exit 1
+fi
+
+ARCH="arm64"
+SUITE="bookworm"
+MIRROR="http://deb.debian.org/debian"
+IMG_NAME="debian-blossom.img"
+IMG_SIZE_MB="${IMG_SIZE_MB:-2560}"
+MOUNT_DIR="/mnt/debian-blossom"
+HOSTNAME="redmi9c-debian"
+ROOT_PASS="debian"
+
+for cmd in debootstrap qemu-aarch64-static mkfs.ext4; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "Ошибка: не найдена утилита '$cmd'. Установи debootstrap, qemu-user-static, e2fsprogs."
+    exit 1
+  fi
+done
+
+echo "[1/7] Создаю пустой образ ${IMG_NAME} (${IMG_SIZE_MB} МБ)..."
+truncate -s "${IMG_SIZE_MB}M" "$IMG_NAME"
+mkfs.ext4 -F -L rootfs "$IMG_NAME"
+
+mkdir -p "$MOUNT_DIR"
+mount -o loop "$IMG_NAME" "$MOUNT_DIR"
+
+cleanup() {
+  echo "Размонтирую ${MOUNT_DIR}..."
+  umount -lf "$MOUNT_DIR/dev/pts" 2>/dev/null || true
+  umount -lf "$MOUNT_DIR/dev" 2>/dev/null || true
+  umount -lf "$MOUNT_DIR/proc" 2>/dev/null || true
+  umount -lf "$MOUNT_DIR/sys" 2>/dev/null || true
+  umount -lf "$MOUNT_DIR" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+echo "[2/7] Запускаю debootstrap (${SUITE} / ${ARCH})..."
+debootstrap --arch="$ARCH" --foreign "$SUITE" "$MOUNT_DIR" "$MIRROR"
+
+cp /usr/bin/qemu-aarch64-static "$MOUNT_DIR/usr/bin/"
+
+echo "[3/7] Завершаю второй этап debootstrap..."
+chroot "$MOUNT_DIR" /debootstrap/debootstrap --second-stage
+
+echo "[4/7] Настраиваю систему и устанавливаю пакеты..."
+mount --bind /dev "$MOUNT_DIR/dev"
+mount --bind /dev/pts "$MOUNT_DIR/dev/pts"
+mount -t proc /proc "$MOUNT_DIR/proc"
+mount -t sysfs /sys "$MOUNT_DIR/sys"
+
+cat << EOF > "$MOUNT_DIR/etc/apt/sources.list"
+deb ${MIRROR} ${SUITE} main contrib non-free non-free-firmware
+deb ${MIRROR} ${SUITE}-updates main contrib non-free non-free-firmware
+deb http://security.debian.org/debian-security ${SUITE}-security main contrib non-free non-free-firmware
+EOF
+
+echo "$HOSTNAME" > "$MOUNT_DIR/etc/hostname"
+cat << EOF > "$MOUNT_DIR/etc/hosts"
+127.0.0.1 localhost
+127.0.1.1 ${HOSTNAME}
+EOF
+
+cat << 'EOF' > "$MOUNT_DIR/etc/fstab"
+tmpfs   /tmp    tmpfs   nodev,nosuid,size=256M  0   0
+EOF
+
+cp -L /etc/resolv.conf "$MOUNT_DIR/etc/resolv.conf"
+printf '#!/bin/sh\nexit 101\n' > "$MOUNT_DIR/usr/sbin/policy-rc.d"
+chmod +x "$MOUNT_DIR/usr/sbin/policy-rc.d"
+
+chroot "$MOUNT_DIR" /bin/bash -c "
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update
+  apt-get install -y --no-install-recommends \
+    systemd systemd-sysv dbus udev \
+    openssh-server sudo curl ca-certificates python3 \
+    network-manager wpasupplicant iw iproute2 iputils-ping net-tools e2fsprogs \
+    zram-tools iptables uidmap fuse-overlayfs slirp4netns
+  apt-get clean
+  rm -rf /var/lib/apt/lists/*
+  echo 'root:${ROOT_PASS}' | chpasswd
+  sed -i 's/^#*PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
+  systemctl enable ssh
+  systemctl enable NetworkManager
+  systemctl enable serial-getty@ttyGS0.service
+  systemctl enable zramswap
+"
+
+mkdir -p "$MOUNT_DIR/etc/default" "$MOUNT_DIR/etc/sysctl.d"
+cat << 'EOF' > "$MOUNT_DIR/etc/default/zramswap"
+ALGO=zstd
+PERCENT=50
+PRIORITY=100
+EOF
+
+cat << 'EOF' > "$MOUNT_DIR/etc/sysctl.d/99-containers.conf"
+net.ipv4.ip_forward=1
+net.ipv6.conf.all.forwarding=1
+EOF
+
+rm -f "$MOUNT_DIR/usr/sbin/policy-rc.d"
+printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "$MOUNT_DIR/etc/resolv.conf"
+
+# Страховочный симлинк на случай запуска с непатченным initramfs от alpican
+ln -sf /sbin/init "$MOUNT_DIR/sbin/openrc-init"
+
+echo "[5/7] Копирую firmware, wmt-pyloader и модули ядра (если есть)..."
+if [[ -d "./firmware" ]]; then
+  mkdir -p "$MOUNT_DIR/lib/firmware"
+  cp -a ./firmware/. "$MOUNT_DIR/lib/firmware/"
+  echo "Прошивки (/lib/firmware) скопированы."
+else
+  echo "Внимание: папка ./firmware не найдена, пропускаю."
+fi
+
+if [[ -d "./wmt-pyloader" ]]; then
+  mkdir -p "$MOUNT_DIR/opt/wmt-pyloader"
+  cp -a ./wmt-pyloader/. "$MOUNT_DIR/opt/wmt-pyloader/"
+
+  cat << 'EOF' > "$MOUNT_DIR/usr/local/sbin/wmt-pyloader-start.sh"
+#!/bin/sh
+set -eu
+
+rm -rf /vendor/firmware /system/etc/firmware
+mkdir -p /vendor /system/etc
+ln -sT /lib/firmware /vendor/firmware
+ln -sT /lib/firmware /system/etc/firmware
+
+cd /opt/wmt-pyloader
+/usr/bin/python3 src/wmt-pyloader.py &
+
+i=0
+while [ "$i" -lt 30 ]; do
+  if ip link show wlan0 >/dev/null 2>&1; then
+    exit 0
+  fi
+  sleep 0.5
+  i=$((i + 1))
+done
+
+echo "Warning: wlan0 did not appear within timeout" >&2
+exit 0
+EOF
+  chmod +x "$MOUNT_DIR/usr/local/sbin/wmt-pyloader-start.sh"
+
+  cat << 'EOF' > "$MOUNT_DIR/etc/systemd/system/wmt-pyloader.service"
+[Unit]
+Description=MediaTek WMT Pyloader (WiFi firmware loader)
+DefaultDependencies=no
+After=local-fs.target systemd-udevd.service
+Before=network-pre.target NetworkManager.service
+Wants=network-pre.target
+
+[Service]
+Type=forking
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/wmt-pyloader-start.sh
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  mkdir -p "$MOUNT_DIR/etc/systemd/system/multi-user.target.wants"
+  ln -sf /etc/systemd/system/wmt-pyloader.service \
+    "$MOUNT_DIR/etc/systemd/system/multi-user.target.wants/wmt-pyloader.service"
+  echo "wmt-pyloader установлен и добавлен в автозапуск systemd."
+else
+  echo "Внимание: папка ./wmt-pyloader не найдена, пропускаю."
+fi
+
+if [[ -d "./modules" ]]; then
+  mkdir -p "$MOUNT_DIR/lib/modules"
+  cp -a ./modules/. "$MOUNT_DIR/lib/modules/"
+  echo "Модули ядра скопированы."
+fi
+
+echo "[6/7] Добавляю сервис однократного расширения раздела при первом запуске..."
+cat << 'EOF' > "$MOUNT_DIR/etc/systemd/system/resize-rootfs.service"
+[Unit]
+Description=Resize rootfs partition on first boot
+After=local-fs.target
+ConditionPathExists=!/etc/.rootfs-resized
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c '/sbin/resize2fs /dev/mmcblk0p41 && touch /etc/.rootfs-resized'
+
+[Install]
+WantedBy=multi-user.target
+EOF
+mkdir -p "$MOUNT_DIR/etc/systemd/system/multi-user.target.wants"
+ln -sf /etc/systemd/system/resize-rootfs.service \
+  "$MOUNT_DIR/etc/systemd/system/multi-user.target.wants/resize-rootfs.service"
+
+echo "[7/7] Завершаю очистку..."
+rm -f "$MOUNT_DIR/usr/bin/qemu-aarch64-static"
+
+echo "Готово! Образ сохранён в ${IMG_NAME}."
